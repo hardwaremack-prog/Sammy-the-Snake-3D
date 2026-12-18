@@ -17,6 +17,9 @@ html,body{margin:0;height:100%;overflow:hidden;color:var(--text);
   background:radial-gradient(ellipse 120% 80% at 50% 0%,#3d7590 0%,#1b3a4e 40%,#0b1620 75%,#05090e 100%);}
 canvas#c{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none}
 button{font:inherit;cursor:pointer}
+/* Raspberry Pi: blurring the moving game behind the panels costs more than drawing the game */
+html.lite *{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+html.lite #hud,html.lite .card{background:rgba(9,17,27,.93)}
 
 /* ---------- HUD ---------- */
 #hud{position:fixed;left:16px;top:16px;bottom:16px;width:252px;padding:20px 20px 16px;background:var(--panel);
@@ -685,10 +688,25 @@ function showNowPlaying(song) {
    Three.js scene
    ===================================================================== */
 const canvas = $('#c');
+// A Raspberry Pi gets lighter shadows, no blur and a picture size that adjusts itself. ?detail=high or ?detail=low picks by hand.
+const LITE = (() => {
+  const want = new URLSearchParams(location.search).get('detail');
+  if (want) return want === 'low';
+  try {
+    const gl = document.createElement('canvas').getContext('webgl'), e = gl.getExtension('WEBGL_debug_renderer_info');
+    return /V3D|VideoCore/i.test(gl.getParameter(e ? e.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+  } catch (e) { return false; }
+})();
+document.documentElement.classList.toggle('lite', LITE);
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// Lite never draws more than a 1080p picture, however big the screen is
+const liteMax = () => Math.min(window.devicePixelRatio || 1, 1080 / innerHeight, 1920 / innerWidth);
+let liteScale = 0.9;
+const setSharpness = () => renderer.setPixelRatio(LITE ? Math.max(0.4, liteMax() * liteScale) : Math.min(window.devicePixelRatio || 1, 2));
+setSharpness();
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.type = LITE ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = !LITE;      // Lite redraws the shadows every other frame
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(38, 1, 0.1, 500);
 
@@ -696,7 +714,7 @@ scene.add(new THREE.HemisphereLight(0xd8efff, 0x1d2a1c, 0.6));
 const sun = new THREE.DirectionalLight(0xfff0d0, 0.85);
 sun.position.set(-12, 30, 16);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.mapSize.set(LITE ? 1024 : 2048, LITE ? 1024 : 2048);
 Object.assign(sun.shadow.camera, { left: -22, right: 22, top: 18, bottom: -18, near: 1, far: 90 });
 sun.shadow.bias = -0.0006;
 scene.add(sun);
@@ -981,7 +999,7 @@ function disposeObj(o) {
 /* ---------- Sammy (the snake) ---------- */
 const MAXSEG = GW * GH;
 const bodyMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.32, metalness: 0.05 });
-const body = new THREE.InstancedMesh(S(0.42, 20, 14), bodyMat, MAXSEG * 2);
+const body = new THREE.InstancedMesh(LITE ? S(0.42, 14, 10) : S(0.42, 20, 14), bodyMat, MAXSEG * 2);
 body.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 body.castShadow = true; body.receiveShadow = true; body.frustumCulled = false;
 scene.add(body);
@@ -1130,6 +1148,7 @@ function refit() {
   if (firstFit) { cam.d = cam.goal.d; cam.ox = cam.goal.ox; cam.oy = cam.goal.oy; firstFit = false; }
 }
 function resize() {
+  setSharpness();
   renderer.setSize(innerWidth, innerHeight, false);
   refit();
 }
@@ -1762,11 +1781,25 @@ $('#name-input').addEventListener('input', e => {
 /* =====================================================================
    Main loop
    ===================================================================== */
-let last = performance.now();
+// Lite: a little less sharp when it can't keep up, sharper again when there's room
+let liteFrames = 0, liteTime = 0, liteTop = 1, liteGood = 0;
+function tuneLite(sec) {
+  if (sec > 0.5) return;               // the window was hidden
+  liteFrames++; liteTime += sec;
+  if (liteTime < 1.5) return;
+  const fps = liteFrames / liteTime; liteFrames = liteTime = 0;
+  let want = liteScale;
+  if (fps < 48 && liteScale > 0.5) { liteTop = liteScale - 0.05; want = Math.max(0.5, liteScale - 0.1); liteGood = 0; }
+  else if (fps > 57 && liteScale < liteTop && ++liteGood >= 4) { want = Math.min(liteTop, liteScale + 0.05); liteGood = 0; }
+  if (Math.abs(want - liteScale) > 0.001) { liteScale = want; setSharpness(); }
+}
+let last = performance.now(), liteFrame = 0;
 const DEMO_STEP = 1 / 9;
 function frame(now) {
   requestAnimationFrame(frame);
-  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  const dt = Math.min(0.05, (now - last) / 1000);
+  if (LITE) { tuneLite((now - last) / 1000); if (liteFrame++ % 2 === 0) renderer.shadowMap.needsUpdate = true; }
+  last = now;
   T += dt;
   let alpha = 1;
   const demo = state === 'title' || state === 'farewell' || state === 'name';
@@ -1839,7 +1872,7 @@ document.fonts && document.fonts.ready && document.fonts.ready.then(refit);
 requestAnimationFrame(frame);
 
 // debug hook for automated testing
-window.__sammy = { get state() { return state; }, get score() { return score; }, get lives() { return lives; }, get snake() { return snake; }, get food() { return food && { x: food.x, y: food.y }; }, get dir() { return dir; }, get obstacles() { return obstacles.map(o => ({ x: o.x, y: o.y, k: o.def.key, hop: !!o.hop, act: o.act && o.act.kind, nextMove: o.nextMove })); }, get gameTime() { return gameTime; } };
+window.__sammy = { get lite() { return { on: LITE, scale: liteScale, ratio: renderer.getPixelRatio() }; }, get state() { return state; }, get score() { return score; }, get lives() { return lives; }, get snake() { return snake; }, get food() { return food && { x: food.x, y: food.y }; }, get dir() { return dir; }, get obstacles() { return obstacles.map(o => ({ x: o.x, y: o.y, k: o.def.key, hop: !!o.hop, act: o.act && o.act.kind, nextMove: o.nextMove })); }, get gameTime() { return gameTime; } };
 })();
 </script>
 </body>
